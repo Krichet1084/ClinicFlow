@@ -1,0 +1,166 @@
+rules_version = '2';
+
+// ClinicFlow security rules (Firestore only, no Cloud Functions).
+//
+// - Patients create their own profile, check in with the clinic's code,
+//   see ONLY their own queue entry and appointments, and can leave or
+//   acknowledge, nothing else.
+// - Staff (role "staff" + clinicId, set by an admin in the Firebase console)
+//   run their clinic: the queue, settings, check-in code and appointments.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function hasProfile() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function me() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isStaff() {
+      return signedIn() && hasProfile() && me().role == 'staff';
+    }
+
+    function isStaffOf(clinicId) {
+      return isStaff() && me().clinicId == clinicId;
+    }
+
+    function isPatient() {
+      return signedIn() && hasProfile() && me().role == 'patient';
+    }
+
+    function changedKeys() {
+      return request.resource.data.diff(resource.data).affectedKeys();
+    }
+
+    // ---------------------------------------------------------------- users
+    match /users/{userId} {
+      allow read: if signedIn() && request.auth.uid == userId;
+
+      // Self sign-up always creates a PATIENT. Staff access is granted by an
+      // admin editing role/clinicId in the Firebase console.
+      allow create: if signedIn() && request.auth.uid == userId
+        && request.resource.data.keys().hasOnly(['name', 'email', 'role', 'createdAt'])
+        && request.resource.data.role == 'patient'
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 80;
+
+      // Users may change their name and their own check-in pointer only.
+      allow update: if signedIn() && request.auth.uid == userId
+        && changedKeys().hasOnly(['name', 'activeQueue', 'lastQueueOutcome']);
+
+      allow delete: if false;
+    }
+
+    // ---------------------------------------------- clinic directory (map)
+    match /directory/{clinicId} {
+      allow read: if signedIn();
+      allow create: if isStaff() && clinicId in [
+        'riverside', 'laurier', 'market', 'glebe', 'hinton', 'westboro',
+        'beechwood', 'altavista', 'merivale', 'kanata', 'orleans', 'barrhaven'];
+      allow update, delete: if isStaffOf(clinicId);
+    }
+
+    // ------------------------------------------------------ live clinics
+    match /clinics/{clinicId} {
+      allow read: if signedIn();
+      allow create, update: if isStaffOf(clinicId);
+
+      // A patient checking in takes the next ticket number, and nothing else.
+      allow update: if isPatient()
+        && changedKeys().hasOnly(['ticketDate', 'ticketCounter'])
+        && request.resource.data.ticketCounter is int
+        && (request.resource.data.ticketCounter == 1
+            || request.resource.data.ticketCounter == resource.data.ticketCounter + 1);
+
+      match /queue/{entryId} {
+        // Staff see the whole queue; a patient sees only their own entry.
+        allow read: if isStaffOf(clinicId)
+          || (signedIn() && resource.data.patientId == request.auth.uid);
+
+        allow create, update, delete: if isStaffOf(clinicId);
+
+        // Check-in: only for yourself, only as "waiting", only with this
+        // clinic's current check-in code, and only while check-in is open.
+        allow create: if isPatient()
+          && request.resource.data.patientId == request.auth.uid
+          && request.resource.data.status == 'waiting'
+          && request.resource.data.priority == false
+          && request.resource.data.source == 'app'
+          && request.resource.data.position == null
+          && request.resource.data.checkedInAt == request.time
+          && request.resource.data.code is string
+          && exists(/databases/$(database)/documents/checkinCodes/$(request.resource.data.code))
+          && get(/databases/$(database)/documents/checkinCodes/$(request.resource.data.code)).data.clinicId == clinicId
+          && get(/databases/$(database)/documents/clinics/$(clinicId)).data.isOpen != false;
+
+        // A patient may say "I'm on my way" or leave the queue. Nothing else.
+        allow update: if signedIn()
+          && resource.data.patientId == request.auth.uid
+          && resource.data.status in ['waiting', 'called']
+          && (changedKeys().hasOnly(['acknowledgedAt', 'updatedAt'])
+              || (changedKeys().hasOnly(['status', 'completedAt', 'updatedAt'])
+                  && request.resource.data.status == 'cancelled'));
+      }
+
+      match /private/{docId} {
+        allow read, write: if isStaffOf(clinicId);
+      }
+    }
+
+    // ---------------------------------------------------- check-in codes
+    // Knowing the code (the document id) is the proof of being at the desk.
+    match /checkinCodes/{code} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create: if isStaffOf(request.resource.data.clinicId);
+      allow delete: if isStaffOf(resource.data.clinicId);
+      allow update: if false;
+    }
+
+    // ------------------------------------------------------ appointments
+    match /appointments/{apptId} {
+      allow read: if signedIn()
+        && (resource.data.accountId == request.auth.uid || isStaffOf(resource.data.clinicId));
+
+      allow create: if isPatient()
+        && request.resource.data.accountId == request.auth.uid
+        && request.resource.data.status == 'booked'
+        && request.resource.data.reason is string
+        && exists(/databases/$(database)/documents/directory/$(request.resource.data.clinicId));
+      allow create: if isStaffOf(request.resource.data.clinicId);
+
+      // Patients cancel their own booking, or it is marked checked in.
+      allow update: if signedIn()
+        && resource.data.accountId == request.auth.uid
+        && resource.data.status == 'booked'
+        && changedKeys().hasOnly(['status', 'cancelledBy', 'updatedAt'])
+        && ((request.resource.data.status == 'cancelled' && request.resource.data.cancelledBy == 'patient')
+            || request.resource.data.status == 'checked_in');
+      allow update: if isStaffOf(resource.data.clinicId)
+        && changedKeys().hasOnly(['status', 'cancelledBy', 'updatedAt']);
+
+      allow delete: if false;
+    }
+
+    // One document per booked time, so the same slot can never be booked twice.
+    // It holds no patient details: anyone signed in may see which times are taken.
+    match /bookedSlots/{slotId} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['clinicId', 'date', 'time', 'clinicDate', 'appointmentId'])
+        && (getAfter(/databases/$(database)/documents/appointments/$(request.resource.data.appointmentId)).data.accountId == request.auth.uid
+            || isStaffOf(request.resource.data.clinicId));
+      allow delete: if signedIn()
+        && (get(/databases/$(database)/documents/appointments/$(resource.data.appointmentId)).data.accountId == request.auth.uid
+            || isStaffOf(resource.data.clinicId));
+      allow update: if false;
+    }
+  }
+}
